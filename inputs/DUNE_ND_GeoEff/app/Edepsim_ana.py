@@ -144,6 +144,9 @@ deps_parentID = np.zeros((maxEdeps,), dtype=np.int32)
 myEvents.Branch('deps_parentID', deps_parentID, 'deps_parentID[nEdeps]/I')
 deps_pdg = np.zeros((maxEdeps,), dtype=np.int32)
 myEvents.Branch('deps_pdg', deps_pdg, 'deps_pdg[nEdeps]/I')
+# index of the deposit in the full (untrimmed) list: equals the h5 uniqID of the untrimmed deposit
+deps_uniqID = np.zeros((maxEdeps,), dtype=np.int32)
+myEvents.Branch('deps_uniqID', deps_uniqID, 'deps_uniqID[nEdeps]/I')
 deps_E_MeV = np.zeros((maxEdeps,), dtype=np.float32)
 myEvents.Branch('deps_E_MeV', deps_E_MeV, 'deps_E_MeV[nEdeps]/F')
 deps_start_t_us = np.zeros((maxEdeps,), dtype=np.float32)
@@ -255,6 +258,8 @@ for jentry in range(entries):
     all_dep_startpos_list = list()
     all_dep_stoppos_list = list()
     all_dep_trkID_list  = list()
+    all_dep_uniqID_list = list()
+    i_dep_all = -1  # counts every deposit, including those removed by --trim
     all_dep_parentID_list = list()
     all_dep_pdg_list = list()
     all_edep_list   = list()
@@ -320,6 +325,7 @@ for jentry in range(entries):
     for containerName, hitSegments in event.SegmentDetectors:
         # iHit is the index, hitSEgment is the data stored at the index in the second item in event.SegementDectectors
         for iHit, hitSegment in enumerate(hitSegments):
+            i_dep_all += 1
 
             # Energy deposit from primary particles
             edep_start_x = hitSegment.GetStart().X() * edep2cm
@@ -353,6 +359,7 @@ for jentry in range(entries):
             all_dep_stoppos_list.append(edep_stop_z)
             all_dep_stoptime_list.append(edep_stop_t)
             all_dep_trkID_list.append(edep_trkID)
+            all_dep_uniqID_list.append(i_dep_all)
             all_dep_parentID_list.append(edep_parentID)
             all_dep_pdg_list.append(edep_pdg)
             all_edep_list.append(edep)
@@ -771,6 +778,7 @@ for jentry in range(entries):
 
                             # LArBath info
                             deps_trkID[:nEdeps[0]] = np.array(all_dep_trkID_list, dtype=np.int32)
+                            deps_uniqID[:nEdeps[0]] = np.array(all_dep_uniqID_list, dtype=np.int32)
                             deps_parentID[:nEdeps[0]] = np.array(all_dep_parentID_list, dtype=np.int32)
                             deps_pdg[:nEdeps[0]] = np.array(all_dep_pdg_list, dtype=np.int32)
                             deps_E_MeV[:nEdeps[0]] = np.array(all_edep_list, dtype=np.float32)

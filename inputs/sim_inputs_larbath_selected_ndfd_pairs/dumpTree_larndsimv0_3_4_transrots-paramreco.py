@@ -191,6 +191,9 @@ def dump(input_file, input_file_trim, output_file, param_reco_file=None, min_nEd
     # Get the input tree out of the file.
     inputTree = inputFile.Get("myEvents")
     inputTreeTrim = inputFileTrim.Get("myEvents")
+    has_trim_uniqID = bool(inputTreeTrim.GetBranch("deps_uniqID"))
+    if not has_trim_uniqID:
+        print("WARNING: trimmed input has no deps_uniqID branch; fd_deps_trim uniqID will be renumbered 0..n-1")
 
     # Get the caf tree for the param reco if it exists
     if param_reco_file is not None:
@@ -401,7 +404,9 @@ def dump(input_file, input_file_trim, output_file, param_reco_file=None, min_nEd
                 (dep_trim[i_dep]["t0_start"] + dep_trim[i_dep]["t0_end"]) / 2.
             )
             dep_trim[i_dep]["dEdx"] = dep_trim[i_dep]["dE"] / dx if dx > 0 else 0
-            dep_trim[i_dep]["uniqID"] = i_dep
+            # same uniqID as the matching deposit in fd_deps / segments (match on eventID + uniqID);
+            # older Edepsim_ana outputs have no deps_uniqID branch -> renumber as before
+            dep_trim[i_dep]["uniqID"] = event_trim.deps_uniqID[i_dep] if has_trim_uniqID else i_dep
             dep_trim[i_dep]["outsideNDLAr"] = -1
         fd_depos_trim_list.append(dep_trim)
         
