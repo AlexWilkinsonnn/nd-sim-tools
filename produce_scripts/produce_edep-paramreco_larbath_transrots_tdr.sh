@@ -61,7 +61,8 @@ else
   cp -r ${INPUT_TAR_DIR_LOCAL}/${INPUTS_DIR} .
   cp -r ${INPUT_TAR_DIR_LOCAL}/${ND_CAFMAKER_DIR} .
   cp -r ${INPUT_TAR_DIR_LOCAL}/${TRANSROTS_DIR} .
-  cp -r ${INPUT_TAR_DIR_LOCAL}/${VENV_DIR} .
+  # the venv may come in a second tarball (submit_stage1.sh), unpacked in INPUT_TAR_DIR_LOCAL_1
+  cp -r ${INPUT_TAR_DIR_LOCAL_1:-$INPUT_TAR_DIR_LOCAL}/${VENV_DIR} .
 fi
 
 RUNNO=$((${PROCESS}+${FIRST}))
