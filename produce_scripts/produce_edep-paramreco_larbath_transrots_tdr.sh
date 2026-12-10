@@ -9,11 +9,11 @@
 ################################################################################
 # Options
 
-GENIE_OUTPATH="/pnfs/dune/scratch/users/colweber/larbath_ndfd_pairs/tdr_sample/FHC/genie"
-EDEP_OUTPATH="/pnfs/dune/scratch/users/colweber/larbath_ndfd_pairs/tdr_sample/FHC/edep"
-CAF_OUTPATH="/pnfs/dune/scratch/users/colweber/larbath_ndfd_pairs/tdr_sample/FHC/caf"
-NDFD_ROOT_OUTPUT="/pnfs/dune/scratch/users/colweber/larbath_ndfd_pairs/tdr_sample/FHC/pair_root"
-PAIR_H5_OUTPUT="/pnfs/dune/scratch/users/colweber/larbath_ndfd_pairs/tdr_sample/FHC/pair_allinfo_h5"
+GENIE_OUTPATH="/pnfs/dune/scratch/users/lorenzog/ndfd_pairs_test/FHC/genie"
+EDEP_OUTPATH="/pnfs/dune/scratch/users/lorenzog/ndfd_pairs_test/FHC/edep"
+CAF_OUTPATH="/pnfs/dune/scratch/users/lorenzog/ndfd_pairs_test/FHC/caf"
+NDFD_ROOT_OUTPUT="/pnfs/dune/scratch/users/lorenzog/ndfd_pairs_test/FHC/pair_root"
+PAIR_H5_OUTPUT="/pnfs/dune/scratch/users/lorenzog/ndfd_pairs_test/FHC/pair_allinfo_h5"
 
 SAVE_GENIE=false
 SAVE_GTRAC=false
@@ -217,6 +217,7 @@ setup eigen v3_3_5
 setup geant4 v4_10_6_p01e -q e20:prof
 setup edepsim v3_2_0 -q e20:prof
 
+unsetup -j libtorch # larsoft libtorch 1.6 on LD_LIBRARY_PATH breaks pip torch 2.x
 source .venv_3.9.2_ndfd_pairs/bin/activate
 if [ "$INTERACTIVE" = true ]; then
   export PYTHONPATH=${PWD}/${TRANSROTS_DIR}/lib:${PYTHONPATH}
@@ -276,6 +277,13 @@ if [ "$SAVE_NDFD_ROOT" = true ]; then
   ifdh cp n2fd_outputs/root_out/n2fd_paired_out.root ${NDFD_ROOT_OUTPUT}/${HORN}.${RNDSEED}.n2fd_paired_out.root
 fi
 if [ "$SAVE_PAIR_H5" = true ]; then
-  ifdh cp ${HORN}.${RNDSEED}.ndfd_preco_pairs.h5 ${PAIR_H5_OUTPUT}/${HORN}.${RNDSEED}.ndfd_preco_pairs.h5
+  if ifdh cp ${HORN}.${RNDSEED}.ndfd_preco_pairs.h5 ${PAIR_H5_OUTPUT}/${HORN}.${RNDSEED}.ndfd_preco_pairs.h5; then
+    echo "h5 file saved: ${PAIR_H5_OUTPUT}/${HORN}.${RNDSEED}.ndfd_preco_pairs.h5"
+  else
+    echo "ERROR: copy of the h5 file to ${PAIR_H5_OUTPUT} failed"
+    exit 1  # fail the job, so jobsub reports it (and mails with -m error)
+  fi
+else
+  echo "h5 file not saved (SAVE_PAIR_H5=${SAVE_PAIR_H5})"
 fi
 
