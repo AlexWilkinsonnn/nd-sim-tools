@@ -1,0 +1,337 @@
+#!/bin/bash
+################################################################################
+# Script to produce edep-sim in LArBath geometry to process through
+# rotation + translation throws to make ECC corrected ND-FD pairs.
+# Using a configuration as close to the TDR production as I can.
+# Also run through normal ND geometry to produce parameterised reco.
+# NDCAFMaker dumper script heavily modified to work with LArBath
+# events in the selection throws format.
+# The GENIE rootracker is also passed through the mu -> e lepton swap
+# (lepton_swap_rootracker.py) and run through edep-sim in LArBath a third time
+# (electron LArBath depos, edep_larbath_swap.<seed>.root).
+################################################################################
+# Options
+
+GENIE_OUTPATH="/pnfs/dune/scratch/users/lorenzog/ndfd_pairs_test/FHC/genie"
+EDEP_OUTPATH="/pnfs/dune/scratch/users/lorenzog/ndfd_pairs_test/FHC/edep"
+CAF_OUTPATH="/pnfs/dune/scratch/users/lorenzog/ndfd_pairs_test/FHC/caf"
+NDFD_ROOT_OUTPUT="/pnfs/dune/scratch/users/lorenzog/ndfd_pairs_test/FHC/pair_root"
+PAIR_H5_OUTPUT="/pnfs/dune/scratch/users/lorenzog/ndfd_pairs_test/FHC/pair_allinfo_h5"
+
+SAVE_GENIE=false
+SAVE_GTRAC=false # GENIE rootracker (edep-sim input), original and lepton-swapped
+SAVE_EDEP=false # edep-sim output (LArBath, original and lepton-swapped)
+SAVE_EDEP_MAKECAF=false # summarised edep-sim for parameterised reco in mackeCAF
+SAVE_CAF=false # currently parameterised reco caf
+SAVE_NDFD_ROOT=false # nd and fd depo data after translation + rotation throws to select
+SAVE_PAIR_H5=true # nd-fd paired data file
+
+# These dirs need to be in the job tarball
+INPUTS_DIR="sim_inputs_larbath_selected_ndfd_pairs"
+ND_CAFMAKER_DIR="ND_CAFMaker"
+TRANSROTS_DIR="DUNE_ND_GeoEff"
+VENV_DIR=".venv_3.9.2_ndfd_pairs"
+LEPTON_SWAP_DIR="lepton_swap" # ndfd_depos/lepton_swap, added to the code tarball by submit_stage1.sh
+
+GEOMETRY_LARBATH="LArBath_ndtopvol.gdml"
+GEOMETRY_ND="MPD_SPY_LAr.gdml"
+GEOMETRY_ND_DUMMY_EDEP="edep_dummy_MPD_SPY_LAr_geo.root"
+TOPVOL_ND="volArgonCubeActive"
+EDEP_MAC="dune-nd.mac"
+EDEP_MAC_SWAP="dune-nd_swap.mac" # made at run time from EDEP_MAC, reading the swapped rootracker
+EDEPSIM_ANA_CFG="UserConfig_tdr_nofdthrows.py"
+
+MODE="neutrino"
+HORN="FHC"
+RHC=""
+FLUX="dk2nu"
+FLUXOPT="--dk2nu"
+# FLUX="gsimple"
+# FLUXOPT="--gsimple"
+FLUXDIR="/cvmfs/dune.osgstorage.org/pnfs/fnal.gov/usr/dune/persistent/stash/Flux/g4lbne/v3r5p4/QGSP_BERT/OptimizedEngineeredNov2017"
+OFFAXIS=0
+OADIR="0m"
+
+# mu -> e lepton swap (lepton_swap_rootracker.py options)
+SWAP_CONSERVE="E"         # --conserve: lepton quantity kept, E (energy) or p (3-momentum)
+SWAP_FRACTION_MISSING=1   # --fraction_missing: fraction of the lepton 4-momentum change lost to the remnant
+
+INTERACTIVE=false # not running on grid
+
+FIRST=$1
+NPOT=$2 # 1e14 ~ 20-30 events
+
+################################################################################
+
+if [ "$INTERACTIVE" = true ]; then
+  PROCESS=0 # or 1?
+else
+  echo "Running on $(hostname) at ${GLIDEIN_Site}. GLIDEIN_DUNESite = ${GLIDEIN_DUNESite}"
+  cp -r ${INPUT_TAR_DIR_LOCAL}/${INPUTS_DIR} .
+  cp -r ${INPUT_TAR_DIR_LOCAL}/${ND_CAFMAKER_DIR} .
+  cp -r ${INPUT_TAR_DIR_LOCAL}/${TRANSROTS_DIR} .
+  cp -r ${INPUT_TAR_DIR_LOCAL}/${LEPTON_SWAP_DIR} .
+  # the venv may come in a second tarball (submit_stage1.sh), unpacked in INPUT_TAR_DIR_LOCAL_1
+  cp -r ${INPUT_TAR_DIR_LOCAL_1:-$INPUT_TAR_DIR_LOCAL}/${VENV_DIR} .
+fi
+
+RUNNO=$((${PROCESS}+${FIRST}))
+RNDSEED=$(expr 1000000*${OFFAXIS}+${RUNNO}+1000000 | bc)
+RNDSEED=`echo "$RNDSEED" | cut -f 1 -d '.'`
+
+NEVENTS="-e ${NPOT}"
+
+cp ${INPUTS_DIR}/* .
+ls -a
+
+# Don't try over and over again to copy a file when it isn't going to work
+export IFDH_CP_UNLINK_ON_ERROR=1
+export IFDH_CP_MAXRETRIES=1
+export IFDH_DEBUG=0
+
+# Dump the current clean environment to to env.sh so it can be restored when needed
+echo "Saving environment env.sh"
+declare -px > env.sh
+
+# Setting up for genie stuff
+source /cvmfs/dune.opensciencegrid.org/products/dune/setup_dune.sh
+setup ifdhc v2_6_6
+setup dk2nugenie   v01_06_01f -q debug:e15
+setup genie_xsec   v2_12_10   -q DefaultPlusValenciaMEC
+setup genie_phyopt v2_12_10   -q dkcharmtau
+setup geant4 v4_10_3_p01b -q e15:prof
+
+# edep-sim needs to know where a certain GEANT .cmake file is...
+G4_cmake_file=`find ${GEANT4_FQ_DIR}/lib64 -name 'Geant4Config.cmake'`
+export Geant4_DIR=`dirname $G4_cmake_file`
+
+# edep-sim needs to have the GEANT bin directory in the path
+export PATH=$PATH:$GEANT4_FQ_DIR/bin
+
+chmod +x copy_dune_flux
+./copy_dune_flux --top ${FLUXDIR} --output flux_files --flavor ${MODE} --maxmb=300 ${FLUXOPT}
+
+echo "flux_files:"
+ls flux_files
+
+# Modify GNuMIFlux.xml to the specified off-axis position
+sed -i "s/<beampos> ( 0.0, 0.05387, 6.66 )/<beampos> ( ${OFFAXIS}, 0.05387, 6.66 )/g" GNuMIFlux.xml
+
+export GXMLPATH=${PWD}:${GXMLPATH}
+export GNUMIXML="GNuMIFlux.xml"
+
+# I have no idea what changed to make the above cause gevgen to not find the GNuMIFlux.xml config.
+# Note if you do export GXMLPATH=${PWD} instead it will find the correct xml but not run because
+# it cannot find any splines
+# NOTE Turns out I didnt need this, just having a fresh shell solved my problems (I didnt think
+# this script could inherit anything important from my env but idk im dumb)
+# export GXMLPATH=${PWD}:${GXMLPATH}
+# export GNUMIXML="GNuMIFlux.xml"
+# export GNUMIFLUXXML="${PWD}/GNuMIFlux.xml"
+# export GDK2NUFLUXXML="${PWD}/GNuMIFlux.xml"
+
+# Run GENIE
+echo "Running gevgen"
+gevgen_fnal \
+    -f flux_files/${FLUX}*,DUNEND \
+    -g ${GEOMETRY_ND} \
+    -t ${TOPVOL_ND} \
+    -L cm -D g_cm3 \
+    ${NEVENTS} \
+    --seed ${RNDSEED} \
+    -r ${RNDSEED} \
+    -o ${MODE} \
+    --message-thresholds Messenger_production.xml \
+    --cross-sections ${GENIEXSECPATH}/gxspl-FNALsmall.xml \
+    --event-record-print-level 0 \
+    --event-generator-list Default+CCMEC
+    #-m ${GEOMETRY}.${TOPVOL}.maxpl.xml \
+cp ${MODE}.${RNDSEED}.ghep.root input_file.ghep.root
+
+# Convert the genie output to rootracker
+echo "Running gntpc"
+gntpc -i input_file.ghep.root -f rootracker \
+      --event-record-print-level 0 \
+      --message-thresholds Messenger_production.xml
+
+# edep-sim wants number of events, but we are doing POT so the files will be slightly different
+# get the number of events from the GENIE files to pass it to edep-sim
+NPER=$(echo "std::cout << gtree->GetEntries() << std::endl;" | \
+       genie -l -b input_file.ghep.root 2>/dev/null | \
+       tail -1)
+
+echo "NPER=${NPER}"
+
+# mu -> e lepton swap of the rootracker: input_file.gtrac.root -> input_file_swap.gtrac.root
+# It needs python3 + PyROOT + numpy, i.e. the root/venv env used below for the pair maker, so it runs
+# in a subshell with that env; the GENIE env (and edep-sim v3_0_0) is kept for the three edep-sim runs.
+echo "Running lepton swap (mu -> e) on the rootracker"
+(
+  unset $(comm -2 -3 <(\
+          printenv | sed 's/=.*//' | sort) <(\
+          sed -e 's/=.*//' -e 's/declare -x //' env.sh | sort))
+  source env.sh
+  source /cvmfs/dune.opensciencegrid.org/products/dune/setup_dune.sh
+  setup root v6_22_08d -q e20:p392:prof
+  source ${VENV_DIR}/bin/activate
+  export PYTHONPATH=${PWD}/${VENV_DIR}/lib/python3.9/site-packages:${PYTHONPATH}
+  python ${LEPTON_SWAP_DIR}/lepton_swap_rootracker.py input_file.gtrac.root input_file_swap.gtrac.root \
+         --generator GENIE \
+         --conserve ${SWAP_CONSERVE} \
+         --fraction_missing ${SWAP_FRACTION_MISSING}
+) || { echo "ERROR: lepton swap failed"; exit 1; }
+
+# edep-sim reads its input file from the macro (/generator/kinematics/rooTracker/input in $EDEP_MAC):
+# make a copy of the macro that reads the swapped rootracker
+sed 's|^/generator/kinematics/rooTracker/input .*|/generator/kinematics/rooTracker/input input_file_swap.gtrac.root|' \
+    ${EDEP_MAC} > ${EDEP_MAC_SWAP}
+grep -q "rooTracker/input input_file_swap.gtrac.root" ${EDEP_MAC_SWAP} || \
+  { echo "ERROR: no rooTracker/input line in ${EDEP_MAC}"; exit 1; }
+
+setup edepsim v3_0_0 -q e19:prof
+
+# We run edepsim once for each detector, plus once in LArBath on the lepton-swapped events
+
+echo "Running edepsim"
+edep-sim -C \
+         -g ${GEOMETRY_LARBATH} \
+         -o edep_larbath.${RNDSEED}.root \
+         -e ${NPER} \
+         $EDEP_MAC
+
+edep-sim -C \
+         -g ${GEOMETRY_ND} \
+         -o edep_ND.${RNDSEED}.root \
+         -e ${NPER} \
+         $EDEP_MAC
+
+echo "Running edepsim on the lepton-swapped (mu -> e) events in LArBath"
+edep-sim -C \
+         -g ${GEOMETRY_LARBATH} \
+         -o edep_larbath_swap.${RNDSEED}.root \
+         -e ${NPER} \
+         $EDEP_MAC_SWAP
+
+# Want to rollback environment to use old ND_CAFMaker scripts
+# Unset all new env vars and then source the old env - probably overkill but it works
+echo "Resetting env with env.sh"
+unset $(comm -2 -3 <(\
+        printenv | sed 's/=.*//' | sort) <(\
+        sed -e 's/=.*//' -e 's/declare -x //' env.sh | sort))
+source env.sh
+
+source ${ND_CAFMAKER_DIR}/ndcaf_setup.sh
+export GXMLPATH=${PWD}:${GXMLPATH}
+export GNUMIXML="GNuMIFlux.xml"
+
+echo "Running makeCAF dumpTree"
+python dumpTree_tdr_nogeoeff_larbath.py --infile_edepsim edep_ND.${RNDSEED}.root \
+                                        --edepsim_geometry edep_ND.${RNDSEED}.root \
+                                        --outfile edep_dump_nd.${RNDSEED}.root
+
+echo "Running makeCAF"
+cd $ND_CAFMAKER_DIR
+./makeCAF --infile ../edep_dump_nd.${RNDSEED}.root \
+          --gfile ../${MODE}.${RNDSEED}.ghep.root \
+          --outfile ../${HORN}.${RNDSEED}.nd.CAF.root \
+          --fhicl ../fhicl.fcl \
+          --seed ${RNDSEED} \
+          ${RHC} \
+          --oa ${OFFAXIS}
+cd ..
+pwd
+
+# Reset env again for GeoEff rotations+translation
+echo "Resetting env with env.sh"
+unset $(comm -2 -3 <(\
+        printenv | sed 's/=.*//' | sort) <(\
+        sed -e 's/=.*//' -e 's/declare -x //' env.sh | sort))
+source env.sh
+pwd
+
+source /cvmfs/dune.opensciencegrid.org/products/dune/setup_dune.sh
+setup dunetpc v09_41_00_02 -q e20:prof
+setup ifdhc v2_6_6
+setup root v6_22_08d -q e20:p392:prof
+setup duneutil v09_65_01d00 -q e20:prof
+setup cmake v3_24_1
+setup gcc v6_4_0
+setup eigen v3_3_5
+setup geant4 v4_10_6_p01e -q e20:prof
+setup edepsim v3_2_0 -q e20:prof
+
+unsetup -j libtorch # larsoft libtorch 1.6 on LD_LIBRARY_PATH breaks pip torch 2.x
+source .venv_3.9.2_ndfd_pairs/bin/activate
+if [ "$INTERACTIVE" = true ]; then
+  export PYTHONPATH=${PWD}/${TRANSROTS_DIR}/lib:${PYTHONPATH}
+  export LD_LIBRARY_PATH=${PWD}/${TRANSROTS_DIR}/lib:${LD_LIBRARY_PATH}
+else
+  export PYTHONPATH=${_CONDOR_JOB_IWD}/${TRANSROTS_DIR}/lib:${_CONDOR_JOB_IWD}/${VENV_DIR}/lib/python3.9/site-packages:${PYTHONPATH}
+  export LD_LIBRARY_PATH=${_CONDOR_JOB_IWD}/${TRANSROTS_DIR}/lib:${LD_LIBRARY_PATH}
+fi
+
+echo "Listing available python packages..."
+pip list
+
+echo "PYTHONPATH=${PYTHONPATH}"
+echo "LD_LIBRARY_PATH=${LD_LIBRARY_PATH}"
+
+echo "Running translation + rotation throws to get selected nd-fd pairs"
+mkdir n2fd_outputs
+mkdir n2fd_outputs_trim
+cd ${TRANSROTS_DIR}/app
+python Edepsim_ana.py --config ../../${EDEPSIM_ANA_CFG} \
+                      --out_dir ../../n2fd_outputs \
+					  --caf_file ../../${HORN}.${RNDSEED}.nd.CAF.root \
+                      ../../edep_larbath.${RNDSEED}.root # 1> /dev/null 2/ /dev/null
+python Edepsim_ana.py --config ../../${EDEPSIM_ANA_CFG} \
+                      --out_dir ../../n2fd_outputs_trim \
+					  --caf_file ../../${HORN}.${RNDSEED}.nd.CAF.root \
+            --vtx_file ../../n2fd_outputs/root_out/n2fd_paired_out.root \
+            --trim ../../edep_larbath.${RNDSEED}.root # 1> /dev/null 2/ /dev/null
+echo "LS-ing n2fd_outputs following Edepsim_ana.py..."
+cd ../../n2fd_outputs
+ls -lrth ./*
+cd ../n2fd_outputs_trim
+ls -lrth ./*
+cd ../
+
+echo "Running nd-fd pair maker"
+ls -lrth
+python dumpTree_larndsimv0_3_4_transrots-paramreco.py --param_reco_file ${HORN}.${RNDSEED}.nd.CAF.root \
+                                                      n2fd_outputs/root_out/n2fd_paired_out.root \
+                                                      n2fd_outputs_trim/root_out/n2fd_paired_out.root \
+                                                      ${HORN}.${RNDSEED}.ndfd_preco_pairs.h5
+
+echo "Copying files to dCache..."
+if [ "$SAVE_GENIE" = true ]; then
+  ifdh cp ${MODE}.${RNDSEED}.ghep.root ${GENIE_OUTPATH}/${HORN}.${RNDSEED}.ghep.root
+fi
+if [ "$SAVE_GTRAC" = true ]; then
+  ifdh cp input_file.gtrac.root ${GENIE_OUTPATH}/${HORN}.${RNDSEED}.gtrac.root
+  ifdh cp input_file_swap.gtrac.root ${GENIE_OUTPATH}/${HORN}.${RNDSEED}.swap.gtrac.root
+fi
+if [ "$SAVE_EDEP" = true ]; then
+  ifdh cp edep_larbath.${RNDSEED}.root ${EDEP_OUTPATH}/${HORN}.${RNDSEED}.edep_larbath.root
+  ifdh cp edep_larbath_swap.${RNDSEED}.root ${EDEP_OUTPATH}/${HORN}.${RNDSEED}.edep_larbath_swap.root
+fi
+if [ "$SAVE_EDEP_MAKECAF" = true ]; then
+  ifdh cp edep_dump_larbath_nd.${RNDSEED}.root ${EDEP_OUTPATH}/${HORN}.${RNDSEED}.edep_dump_larbath_nd.root
+fi
+if [ "$SAVE_CAF" = true ]; then
+  ifdh cp ${HORN}.${RNDSEED}.nd.CAF.root ${CAF_OUTPATH}/${HORN}.${RNDSEED}.nd.CAF.root
+fi
+if [ "$SAVE_NDFD_ROOT" = true ]; then
+  ifdh cp n2fd_outputs/root_out/n2fd_paired_out.root ${NDFD_ROOT_OUTPUT}/${HORN}.${RNDSEED}.n2fd_paired_out.root
+fi
+if [ "$SAVE_PAIR_H5" = true ]; then
+  if ifdh cp ${HORN}.${RNDSEED}.ndfd_preco_pairs.h5 ${PAIR_H5_OUTPUT}/${HORN}.${RNDSEED}.ndfd_preco_pairs.h5; then
+    echo "h5 file saved: ${PAIR_H5_OUTPUT}/${HORN}.${RNDSEED}.ndfd_preco_pairs.h5"
+  else
+    echo "ERROR: copy of the h5 file to ${PAIR_H5_OUTPUT} failed"
+    exit 1  # fail the job, so jobsub reports it (and mails with -m error)
+  fi
+else
+  echo "h5 file not saved (SAVE_PAIR_H5=${SAVE_PAIR_H5})"
+fi
+
