@@ -8,7 +8,10 @@
 # events in the selection throws format.
 # The GENIE rootracker is also passed through the mu -> e lepton swap
 # (lepton_swap_rootracker.py) and run through edep-sim in LArBath a third time
-# (electron LArBath depos, edep_larbath_swap.<seed>.root).
+# (electron LArBath depos, edep_larbath_swap.<seed>.root). These go through the
+# untrimmed throws with exactly the ND throw and FD vertex of their muon partners
+# (Edepsim_ana.py --fixed_throws_file) and are saved in the fd_deps_electron
+# dataset of the output h5.
 ################################################################################
 # Options
 
@@ -279,6 +282,7 @@ echo "LD_LIBRARY_PATH=${LD_LIBRARY_PATH}"
 echo "Running translation + rotation throws to get selected nd-fd pairs"
 mkdir n2fd_outputs
 mkdir n2fd_outputs_trim
+mkdir n2fd_outputs_electron
 cd ${TRANSROTS_DIR}/app
 python Edepsim_ana.py --config ../../${EDEPSIM_ANA_CFG} \
                       --out_dir ../../n2fd_outputs \
@@ -289,19 +293,84 @@ python Edepsim_ana.py --config ../../${EDEPSIM_ANA_CFG} \
 					  --caf_file ../../${HORN}.${RNDSEED}.nd.CAF.root \
             --vtx_file ../../n2fd_outputs/root_out/n2fd_paired_out.root \
             --trim ../../edep_larbath.${RNDSEED}.root # 1> /dev/null 2/ /dev/null
+# Lepton-swapped (electron) events, untrimmed: no throws or selection of their own, each event gets the
+# ND throw (vertex, phi) and FD vertex of the same entry of the muon pass above, so the same FD vertex
+# position and orientation. Same CAF event list -> same entries; the GENIE vertex is checked per event.
+if ! python Edepsim_ana.py --config ../../${EDEPSIM_ANA_CFG} \
+                      --out_dir ../../n2fd_outputs_electron \
+                      --caf_file ../../${HORN}.${RNDSEED}.nd.CAF.root \
+                      --fixed_throws_file ../../n2fd_outputs/root_out/n2fd_paired_out.root \
+                      ../../edep_larbath_swap.${RNDSEED}.root; then
+  echo "ERROR: Edepsim_ana.py on the lepton-swapped events failed"
+  exit 1
+fi
 echo "LS-ing n2fd_outputs following Edepsim_ana.py..."
 cd ../../n2fd_outputs
 ls -lrth ./*
 cd ../n2fd_outputs_trim
 ls -lrth ./*
+cd ../n2fd_outputs_electron
+ls -lrth ./*
 cd ../
 
 echo "Running nd-fd pair maker"
 ls -lrth
+# --electron_file: the swapped (electron) events skip step C (they are not ND events: no
+# dumpTree/makeCAF) and the trim pass of step D. The pair maker writes their FD deposits to the
+# fd_deps_electron dataset, for every written event (same eventIDs as fd_deps; mu -> e swapped if the
+# primary lepton is a muon, unchanged otherwise, e.g. NC). Same entry as the muon pass; the job fails if
+# the GENIE vertex, ND throw or FD vertex differ from the muon partner's.
 python dumpTree_larndsimv0_3_4_transrots-paramreco.py --param_reco_file ${HORN}.${RNDSEED}.nd.CAF.root \
+                                                      --electron_file n2fd_outputs_electron/root_out/n2fd_paired_out.root \
                                                       n2fd_outputs/root_out/n2fd_paired_out.root \
                                                       n2fd_outputs_trim/root_out/n2fd_paired_out.root \
                                                       ${HORN}.${RNDSEED}.ndfd_preco_pairs.h5
+
+# Event counts through the chain, for the job log (read only: a failure here only prints a warning)
+echo "Event count summary"
+python - ${MODE}.${RNDSEED}.ghep.root input_file.gtrac.root input_file_swap.gtrac.root \
+         edep_larbath.${RNDSEED}.root edep_ND.${RNDSEED}.root edep_larbath_swap.${RNDSEED}.root \
+         ${HORN}.${RNDSEED}.nd.CAF.root n2fd_outputs/root_out/n2fd_paired_out.root \
+         n2fd_outputs_trim/root_out/n2fd_paired_out.root n2fd_outputs_electron/root_out/n2fd_paired_out.root \
+         ${HORN}.${RNDSEED}.ndfd_preco_pairs.h5 <<'EOF' || echo "WARNING: event count summary failed"
+import sys
+import ROOT
+import numpy as np
+import h5py
+(ghep, gtrac, gtrac_swap, edep_lb, edep_nd, edep_lb_swap, caf,
+ n2fd, n2fd_trim, n2fd_ele, h5) = sys.argv[1:]
+
+def entries(path, tree, passed=False):
+    f = ROOT.TFile.Open(path)
+    if not f or f.IsZombie():
+        return "missing"
+    t = f.Get(tree)
+    if not t:
+        return "no {} tree".format(tree)
+    n = t.GetEntries()
+    if passed:
+        n = "{} ({} passed throws)".format(n, t.GetEntries("nd_fd_throws_passed"))
+    f.Close()
+    return n
+
+rows = [("1A GENIE (ghep)", ghep, "gtree", False),
+        ("1A GENIE rootracker", gtrac, "gRooTracker", False),
+        ("1B lepton-swapped rootracker", gtrac_swap, "gRooTracker", False),
+        ("1B edep-sim LAr bath", edep_lb, "EDepSimEvents", False),
+        ("1B edep-sim ND", edep_nd, "EDepSimEvents", False),
+        ("1B edep-sim LAr bath, swapped", edep_lb_swap, "EDepSimEvents", False),
+        ("1C CAF", caf, "caf", False),
+        ("1D throws, untrimmed", n2fd, "myEvents", True),
+        ("1D throws, trim", n2fd_trim, "myEvents", True),
+        ("1D throws, swapped (electron)", n2fd_ele, "myEvents", True)]
+for label, path, tree, passed in rows:
+    print("  {:32s} {}".format(label, entries(path, tree, passed)))
+with h5py.File(h5, "r") as f:
+    for k in f:
+        d = f[k]
+        ev = len(np.unique(d["eventID"])) if d.dtype.names and "eventID" in d.dtype.names else "-"
+        print("  {:32s} {} rows, {} events".format("1E h5 " + k, d.shape[0], ev))
+EOF
 
 echo "Copying files to dCache..."
 if [ "$SAVE_GENIE" = true ]; then
@@ -323,6 +392,7 @@ if [ "$SAVE_CAF" = true ]; then
 fi
 if [ "$SAVE_NDFD_ROOT" = true ]; then
   ifdh cp n2fd_outputs/root_out/n2fd_paired_out.root ${NDFD_ROOT_OUTPUT}/${HORN}.${RNDSEED}.n2fd_paired_out.root
+  ifdh cp n2fd_outputs_electron/root_out/n2fd_paired_out.root ${NDFD_ROOT_OUTPUT}/${HORN}.${RNDSEED}.n2fd_paired_out_electron.root
 fi
 if [ "$SAVE_PAIR_H5" = true ]; then
   if ifdh cp ${HORN}.${RNDSEED}.ndfd_preco_pairs.h5 ${PAIR_H5_OUTPUT}/${HORN}.${RNDSEED}.ndfd_preco_pairs.h5; then

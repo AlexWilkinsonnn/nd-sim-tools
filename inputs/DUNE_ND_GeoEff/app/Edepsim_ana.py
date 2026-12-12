@@ -31,7 +31,18 @@ parser.add_argument(
 parser.add_argument("--caf_file", type=str)
 parser.add_argument("--vtx_file", type=str, default="../../n2fd_outputs/root_out/n2fd_paired_out.root")
 parser.add_argument("--trim", action="store_true", help="Whether to trim the Edeps to only include those in volArgonCubeActive")
+parser.add_argument(
+    "--fixed_throws_file", type=str, default=None,
+    help="Output (n2fd_paired_out.root) of an untrimmed pass over the same GENIE events, e.g. the muon "
+         "events of a lepton-swapped (mu -> e) sample. Each event gets exactly the ND throw (vertex, phi) "
+         "and FD vertex of the same entry there, with no selection of its own (ND FV, vetoes, lepton NN); "
+         "events that failed there are written as failed. Needs the nd_throw_rot_rad branch."
+)
 args = parser.parse_args()
+if args.fixed_throws_file is not None and args.trim:
+    print("Error: --fixed_throws_file and --trim cannot be used together.")
+    sys.exit(1)
+fixed = args.fixed_throws_file is not None
 a, config_file, out_path, caf, vtx_file_str = args.input, args.config, args.out_dir, args.caf_file, args.vtx_file
 
 with open(config_file) as infile:
@@ -67,6 +78,27 @@ if args.trim:
     vtxTree = vtx_file.Get("myEvents")
     for event in vtxTree:
         xyz_fd_vertices.append([event.fd_vtx_cm_pair_nd_nonecc[0], event.fd_vtx_cm_pair_nd_nonecc[1], event.fd_vtx_cm_pair_nd_nonecc[2]])
+
+# Throws to reproduce, per entry (same CAF event list -> same entry order as this run)
+fixed_throws = []
+if fixed:
+    fixed_file = TFile(args.fixed_throws_file, "READ")
+    fixedTree = fixed_file.Get("myEvents") if fixed_file and not fixed_file.IsZombie() else None
+    if not fixedTree:
+        print("Error: no myEvents tree in fixed throws file", args.fixed_throws_file)
+        sys.exit(1)
+    if not fixedTree.GetBranch("nd_throw_rot_rad"):
+        print("Error: no nd_throw_rot_rad branch in", args.fixed_throws_file, "(made by an older Edepsim_ana.py?)")
+        sys.exit(1)
+    for event in fixedTree:
+        fixed_throws.append({
+            "passed": int(event.nd_fd_throws_passed),
+            "larbath_vtx": [event.larbath_vtx_cm[i] for i in range(3)],
+            "nd_vtx": [event.nd_vtx_cm_nonecc[i] for i in range(3)],
+            "rot": float(event.nd_throw_rot_rad),
+            "fd_vtx": [event.fd_vtx_cm_pair_nd_nonecc[i] for i in range(3)],
+        })
+    print("Read", len(fixed_throws), "throws to reproduce from", args.fixed_throws_file)
 
 event = TG4Event()
 inputTree.SetBranchAddress("Event", event)
@@ -176,6 +208,10 @@ myEvents.Branch('larbath_deps_stop_z_cm', larbath_deps_stop_z_cm, 'larbath_deps_
 # Random thrown vertex in ND (paired evt)
 nd_vtx_cm_nonecc = array('f', 3*[0.0])
 myEvents.Branch('nd_vtx_cm_nonecc', nd_vtx_cm_nonecc, 'nd_vtx_cm_nonecc[3]/F')
+# phi rotation of the ND throw about the beam direction (geoEff rotations[0]); with nd_vtx_cm_nonecc and
+# fd_vtx_cm_pair_nd_nonecc it fixes the full transform, so it can be reproduced (--fixed_throws_file)
+nd_throw_rot_rad = array('f', [0.0])
+myEvents.Branch('nd_throw_rot_rad', nd_throw_rot_rad, 'nd_throw_rot_rad/F')
 # Muon selection probability in ND LAr and tracker
 nd_lep_contained_prob_nonecc = array('f', [0.0])
 myEvents.Branch('nd_lep_contained_prob_nonecc', nd_lep_contained_prob_nonecc, 'nd_lep_contained_prob_nonecc/F')
@@ -286,6 +322,7 @@ for jentry in range(entries):
     nd_lep_contained_prob_nonecc[0] = -1; nd_lep_tracker_prob_nonecc[0] = -1;
     nd_lep_ke_MeV_exit_ndlar_nonecc[0] = 0
     nd_vtx_cm_nonecc[0] = 0; nd_vtx_cm_nonecc[1] = 0; nd_vtx_cm_nonecc[2] = 0;
+    nd_throw_rot_rad[0] = 0
     fd_vtx_cm_pair_nd_nonecc[0] = 0; fd_vtx_cm_pair_nd_nonecc[1] = 0; fd_vtx_cm_pair_nd_nonecc[2] = 0;
     nd_fd_throws_passed[0] = 0
     FD_TrueHadEdep[0] = 0; FD_TrueHadOutEdep[0] = 0; FD_TrueHadContEdep[0] = 0;
@@ -472,6 +509,24 @@ for jentry in range(entries):
     # Randomly throw the Genie Gen event in ND
     tot_nd_throw = 0
 
+    # --fixed_throws_file: take this entry's throw from there instead (no selection here).
+    # Same GENIE vertex is required: the ND throw rotation depends on it (setVertex/setDecayPos).
+    if fixed:
+        if entry_counter >= len(fixed_throws):
+            print("Error: entry", entry_counter, "(jentry", jentry, ") not in fixed throws file (", len(fixed_throws), "entries)")
+            sys.exit(1)
+        ft = fixed_throws[entry_counter]
+        if not ft["passed"]:
+            print("-- fixed throws: event failed in", args.fixed_throws_file, ", writing it as failed")
+            tot_nd_throw = max_nd_throws  # skip the throw loop
+        elif max(abs(posx - ft["larbath_vtx"][0]), abs(posy - ft["larbath_vtx"][1]), abs(posz - ft["larbath_vtx"][2])) > 0.01:  # cm; stored as float32
+            print("Error: jentry", jentry, ": vertex", [posx, posy, posz], "!= vertex", ft["larbath_vtx"], "in", args.fixed_throws_file, "(entries misaligned?)")
+            sys.exit(1)
+        elif ft["nd_vtx"] == [0.0, 0.0, 0.0] and ft["rot"] == 0.0:
+            # throwTransforms(0, 0, 0, 0) means "random" in geoEff: cannot be reproduced this way
+            print("Error: jentry", jentry, ": fixed ND throw is (0, 0, 0) with rotation 0, which geoEff treats as a random throw")
+            sys.exit(1)
+
     # If after max_nd_throws still don't pass at nd, stop and move to next event (otherwise too much computing resources)
     while tot_nd_throw < max_nd_throws:
         print ("-- tot nd throw:", tot_nd_throw)
@@ -484,7 +539,10 @@ for jentry in range(entries):
         # Only do one throw in ND at a time
         ####################################
         geoEff.setNthrows(1)
-        geoEff.throwTransforms(0.0, 0.0, 0.0, 2*pi) # this randomly generates new vtx position and a rotation angle w.r.t. the neutrino direction
+        if fixed:  # the throw of the same entry in the fixed throws file
+            geoEff.throwTransforms(ft["nd_vtx"][0], ft["nd_vtx"][1], ft["nd_vtx"][2], ft["rot"])
+        else:
+            geoEff.throwTransforms(0.0, 0.0, 0.0, 2*pi) # this randomly generates new vtx position and a rotation angle w.r.t. the neutrino direction
 
         # Get the randomly generated vtx x, y, z, and the angle
         throwVtxX_nd = geoEff.getCurrentThrowTranslationsX() # cm
@@ -493,7 +551,7 @@ for jentry in range(entries):
         throwAngle = geoEff.getCurrentThrowRotations()
 
         # Require random thrown vtx pos outside in ND dead regions
-        if ( IsInNDFV( throwVtxX_nd[0] - NDLAr_OnAxis_offset[0], throwVtxY_nd[0] - NDLAr_OnAxis_offset[1], throwVtxZ_nd[0] - NDLAr_OnAxis_offset[2]) ):
+        if ( fixed or IsInNDFV( throwVtxX_nd[0] - NDLAr_OnAxis_offset[0], throwVtxY_nd[0] - NDLAr_OnAxis_offset[1], throwVtxZ_nd[0] - NDLAr_OnAxis_offset[2]) ):
             print ("-- nd throw", tot_nd_throw, "is in nd FV")
 
             # Interpolate neutrino production point (beam coordinate) for the random throw, unit meter
@@ -514,7 +572,7 @@ for jentry in range(entries):
             geoEff.setHitSegPoss(had_dep_pos_list)
             ndrandthrowresulthad = geoEff.getNDContainment4RandomThrowX() # returns a struct
 
-            if (ndrandthrowresulthad.containresult[0][0][0] != 0):
+            if (fixed or ndrandthrowresulthad.containresult[0][0][0] != 0):
                 print ("-- nd throw", tot_nd_throw, "passed nd had veto")
                 ###########################################################
                 # Random throw passed ND hadronic veto !
@@ -594,7 +652,7 @@ for jentry in range(entries):
                 print ("--- nn prob. contained: ", nd_lep_contained_prob_nonecc[0], ", tracker: ", nd_lep_tracker_prob_nonecc[0])
 
                 # Apply lepton selection for the throw
-                if nd_lep_contained_prob_nonecc[0] >= nd_contained_mu_cut or nd_lep_tracker_prob_nonecc[0] >= nd_tracker_mu_cut:
+                if fixed or nd_lep_contained_prob_nonecc[0] >= nd_contained_mu_cut or nd_lep_tracker_prob_nonecc[0] >= nd_tracker_mu_cut:
                     # All info we need for transformed lep e deposits
                     lepdeps_E_MeV[:nLepEdeps[0]] = np.array(lep_edep_list, dtype=np.float32)
                     nd_lepdeps_x_cm_nonecc[:nLepEdeps[0]] = np.array(ndrandthrowresultlep.thrownEdepspos[0][0,:], dtype=np.float32)
@@ -693,7 +751,9 @@ for jentry in range(entries):
                         # Below do random throw (translate only) in FD similar to ND: only one throw in FD at a time
                         ##########################################################################################
                         geoEff.setNthrowsFD(1)
-                        if args.trim:  # If trimming, use FD vertex position from non-trim throw
+                        if fixed:  # FD vertex of the same entry in the fixed throws file
+                            geoEff.throwTransformsFD(ft["fd_vtx"][0], ft["fd_vtx"][1], ft["fd_vtx"][2])
+                        elif args.trim:  # If trimming, use FD vertex position from non-trim throw
                             geoEff.throwTransformsFD(xyz_fd_vertices[entry_counter][0], xyz_fd_vertices[entry_counter][1], xyz_fd_vertices[entry_counter][2])
 
                         else:
@@ -707,7 +767,7 @@ for jentry in range(entries):
                         geoEff.setHitSegEdeps(had_edep_list) # use the same had edep list
                         fdthrowresulthad_pair_nd_nonecc = geoEff.getFDContainment4RandomThrow(had_posdep_fdorig_matrix)
 
-                        if (fdthrowresulthad_pair_nd_nonecc.containresult[0][0][0] != 0):
+                        if (fixed or fdthrowresulthad_pair_nd_nonecc.containresult[0][0][0] != 0):
                             print ("---- tot fd throw to pair nd-non-ecc:", tot_fd_throw_pair_nd_nonecc, "passed fd had veto")
                             print ("---- throw x: ", fd_vtx_x_cm_pair_nd_nonecc[0], "y: ", fd_vtx_y_cm_pair_nd_nonecc[0], ", z: ", fd_vtx_z_cm_pair_nd_nonecc[0])
                             ###########################################################
@@ -798,11 +858,15 @@ for jentry in range(entries):
                             nd_vtx_cm_nonecc[0] = throwVtxX_nd[0]
                             nd_vtx_cm_nonecc[1] = throwVtxY_nd[0]
                             nd_vtx_cm_nonecc[2] = throwVtxZ_nd[0]
+                            nd_throw_rot_rad[0] = throwAngle[0]
 
                             # Paired fd event to nd non-ecc evt
                             fd_vtx_cm_pair_nd_nonecc[0] = fd_vtx_x_cm_pair_nd_nonecc[0]
                             fd_vtx_cm_pair_nd_nonecc[1] = fd_vtx_y_cm_pair_nd_nonecc[0]
                             fd_vtx_cm_pair_nd_nonecc[2] = fd_vtx_z_cm_pair_nd_nonecc[0]
+                            if fixed and (list(nd_vtx_cm_nonecc) != ft["nd_vtx"] or nd_throw_rot_rad[0] != ft["rot"] or list(fd_vtx_cm_pair_nd_nonecc) != ft["fd_vtx"]):
+                                print("Error: jentry", jentry, ": throw not reproduced: nd vtx", list(nd_vtx_cm_nonecc), "rot", nd_throw_rot_rad[0], "fd vtx", list(fd_vtx_cm_pair_nd_nonecc), "!= fixed", ft)
+                                sys.exit(1)
                             fd_deps_start_x_cm_pair_nd_nonecc[:nEdeps[0]] = np.array(fdthrowresultall_start_pair_nd_nonecc.thrownEdepspos[0][0,:], dtype=np.float32)
                             fd_deps_start_y_cm_pair_nd_nonecc[:nEdeps[0]] = np.array(fdthrowresultall_start_pair_nd_nonecc.thrownEdepspos[0][1,:], dtype=np.float32)
                             fd_deps_start_z_cm_pair_nd_nonecc[:nEdeps[0]] = np.array(fdthrowresultall_start_pair_nd_nonecc.thrownEdepspos[0][2,:], dtype=np.float32)
@@ -860,6 +924,10 @@ for jentry in range(entries):
     myEvents.Fill()
     
     entry_counter += 1
+
+if fixed and entry_counter != len(fixed_throws):
+    print("Error:", entry_counter, "events processed but", len(fixed_throws), "entries in fixed throws file", args.fixed_throws_file)
+    sys.exit(1)
 
 f_out.cd()
 myEvents.Write()

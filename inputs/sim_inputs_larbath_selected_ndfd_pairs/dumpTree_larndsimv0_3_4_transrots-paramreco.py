@@ -2,6 +2,12 @@
 Converts ROOT file created by edep-sim and passed through translations and rotations
 into HDF5 format. Optionally adds ND parameterised reco (this would be produced with the same genie
 info processed through edep-sim with the ND geom rather than larbath)
+Optionally (--electron_file) adds fd_deps_electron: the FD deposits of the lepton-swapped LAr-bath
+edep-sim run, for every written event (same eventIDs as fd_deps): events with a muon as primary lepton
+are mu -> e swapped, the others (NC, nue CC, ...) are the same generator event, unchanged.
+electron_file is the untrimmed Edepsim_ana.py output of the swapped run made with
+--fixed_throws_file <input_file>: each event has the same ND throw and FD vertex (same FD vertex
+position and orientation) as its partner in input_file.
 """
 from math import sqrt
 
@@ -97,8 +103,33 @@ lepton_dtype = np.dtype([("eventID", "u4"),
                          ("nn_lep_contained_prob", "f4"), ("nn_lep_tracker_prob", "f4"),
                          ("lep_ke_outside_ndlar_MeV", "f4")])
 
+def fd_deps_from_event(ev, i_event):
+    """FD deposits of one Edepsim_ana.py myEvents entry, in depos_dtype: the same columns as the
+    fd_deps loop in dump() (positions at the FD throw, uniqID = deposit index)."""
+    n = int(ev.nEdeps)
+    def br(name):
+        return np.array([getattr(ev, name)[i] for i in range(n)], dtype=np.float64)
+    dep = np.empty(n, dtype=depos_dtype)
+    dep["eventID"] = i_event
+    dep["uniqID"] = np.arange(n)
+    for c in "xyz":
+        dep[c + "_start"] = br("fd_deps_start_{}_cm_pair_nd_nonecc".format(c))
+        dep[c + "_end"] = br("fd_deps_stop_{}_cm_pair_nd_nonecc".format(c))
+        dep[c] = (dep[c + "_start"] + dep[c + "_end"]) / 2.
+    dep["t0_start"] = br("deps_start_t_us")
+    dep["t0_end"] = br("deps_stop_t_us")
+    dep["t0"] = (dep["t0_start"] + dep["t0_end"]) / 2.
+    # same precision as the fd_deps loop: differences and squares in float32, sqrt in float64
+    dx = np.sqrt(((dep["x_end"] - dep["x_start"])**2 + (dep["y_end"] - dep["y_start"])**2
+                  + (dep["z_end"] - dep["z_start"])**2).astype(np.float64))
+    dep["dx"] = dx
+    dep["dE"] = br("deps_E_MeV")
+    dep["dEdx"] = np.divide(dep["dE"].astype(np.float64), dx, out=np.zeros(n), where=dx > 0)
+    dep["outsideNDLAr"] = -1
+    return dep
+
 # Prep HDF5 file for writing
-def initHDF5File(output_file, paramreco):
+def initHDF5File(output_file, paramreco, lepton_swap=False):
     with h5py.File(output_file, 'w') as f:
         f.create_dataset('segments', (0,), dtype=segments_dtype, maxshape=(None,))
         f.create_dataset('vertices', (0,), dtype=vertices_dtype, maxshape=(None,))
@@ -107,6 +138,8 @@ def initHDF5File(output_file, paramreco):
         f.create_dataset('fd_deps', (0,), dtype=depos_dtype, maxshape=(None,))
         f.create_dataset('fd_deps_trim', (0,), dtype=depos_dtype, maxshape=(None,))
         f.create_dataset('fd_vertices', (0,), dtype=vertices_dtype, maxshape=(None,))
+        if lepton_swap:
+            f.create_dataset('fd_deps_electron', (0,), dtype=depos_dtype, maxshape=(None,))
         if paramreco:
             f.create_dataset("nd_ehad", (0,), dtype=nd_ehad_dtype, maxshape=(None,))
             f.create_dataset('nd_paramreco', (0,), dtype=paramreco_dtype, maxshape=(None,))
@@ -116,13 +149,20 @@ def initHDF5File(output_file, paramreco):
 
 # Resize HDF5 file and save output arrays
 def updateHDF5File(
-    output_file, segments, vertices, fd_deps, fd_deps_trim, fd_vertices, fd_ehad, fd_ehad_trim, nd_ehad, nd_paramreco, nd_paramreco_part, primaries, lepton
+    output_file, segments, vertices, fd_deps, fd_deps_trim, fd_vertices, fd_ehad, fd_ehad_trim, nd_ehad, nd_paramreco, nd_paramreco_part, primaries, lepton,
+    fd_deps_electron=()
 ):
     if any([
-        len(segments), len(vertices), len(fd_deps), len(fd_deps_trim), len(fd_vertices), 
-        len(fd_ehad), len(fd_ehad_trim), len(nd_ehad), len(nd_paramreco), len(nd_paramreco_part), len(primaries), len(lepton)
+        len(segments), len(vertices), len(fd_deps), len(fd_deps_trim), len(fd_vertices),
+        len(fd_ehad), len(fd_ehad_trim), len(nd_ehad), len(nd_paramreco), len(nd_paramreco_part), len(primaries), len(lepton),
+        len(fd_deps_electron)
     ]):
         with h5py.File(output_file, 'a') as f:
+            if len(fd_deps_electron):
+                ndeps_e = len(f['fd_deps_electron'])
+                f['fd_deps_electron'].resize((ndeps_e+len(fd_deps_electron),))
+                f['fd_deps_electron'][ndeps_e:] = fd_deps_electron
+
             if len(segments):
                 nseg = len(f['segments'])
                 f['segments'].resize((nseg+len(segments),))
@@ -184,7 +224,7 @@ def updateHDF5File(
                 f['lepton'][nlep:] = lepton
 
 # Read a file and dump it.
-def dump(input_file, input_file_trim, output_file, param_reco_file=None, min_nEdeps=20):
+def dump(input_file, input_file_trim, output_file, param_reco_file=None, min_nEdeps=20, electron_file=None):
     # The input file is generated in a previous test (100TestTree.sh).
     inputFile = TFile(input_file)
     inputFileTrim = TFile(input_file_trim)
@@ -207,8 +247,19 @@ def dump(input_file, input_file_trim, output_file, param_reco_file=None, min_nEd
             )
         paramrecoTree_itr = iter(paramrecoTree)
 
+    # Lepton-swapped (mu -> e) events thrown like input_file (Edepsim_ana.py --fixed_throws_file), if given
+    if electron_file is not None:
+        electronFile = TFile(electron_file)
+        electronTree = electronFile.Get("myEvents")
+        if not electronTree:
+            raise ValueError("no myEvents tree in {}".format(electron_file))
+        if electronTree.GetEntries() != inputTree.GetEntries():
+            raise ValueError("{} has {} entries, {} has {}: not the same events".format(
+                electron_file, electronTree.GetEntries(), input_file, inputTree.GetEntries()))
+        n_ele_written, n_ele_swapped, n_ele_pdg_mismatch = 0, 0, 0
+
     # Prep output file
-    initHDF5File(output_file, param_reco_file is not None)
+    initHDF5File(output_file, param_reco_file is not None, electron_file is not None)
 
     segments_list = list()
     fd_depos_list = list()
@@ -222,6 +273,7 @@ def dump(input_file, input_file_trim, output_file, param_reco_file=None, min_nEd
     param_reco_part_list = list()
     primaries_list = list()
     lepton_list = list()
+    fd_depos_electron_list = list()
 
     for i_event, (event, event_trim) in enumerate(zip(inputTree, inputTreeTrim)):
         if ((i_event) % 50 == 0):
@@ -439,6 +491,42 @@ def dump(input_file, input_file_trim, output_file, param_reco_file=None, min_nEd
         fd_ehad_trim["hadTrue"] = caf_had_true
         fd_ehad_list_trim.append(fd_ehad_trim)
 
+        # Dump the FD deposits of the same event in the lepton-swapped run, for EVERY written event
+        # (same eventIDs as fd_deps): events with a muon as primary lepton were swapped (mu -> e), the
+        # others (NC, nue CC, ...) went through the swap unchanged. Same entry as input_file (same CAF
+        # event list); Edepsim_ana.py --fixed_throws_file gave it the same ND throw and FD vertex.
+        # A misaligned or differently thrown entry would break the pairing: stop instead of skipping.
+        if electron_file is not None:
+            electronTree.GetEntry(i_event)
+            ev_e = electronTree
+            if not ev_e.nd_fd_throws_passed:
+                raise ValueError("event {}: throws failed in {} but passed in {}".format(
+                    i_event, electron_file, input_file))
+            for br in ("larbath_vtx_cm", "nd_vtx_cm_nonecc", "fd_vtx_cm_pair_nd_nonecc"):
+                v_e = [getattr(ev_e, br)[k] for k in range(3)]
+                v_mu = [getattr(event, br)[k] for k in range(3)]
+                if not np.allclose(v_e, v_mu, rtol=0, atol=0.01 if br == "larbath_vtx_cm" else 0):
+                    raise ValueError("event {}: {} {} in {} != {} in {}".format(
+                        i_event, br, v_e, electron_file, v_mu, input_file))
+            if ev_e.nd_throw_rot_rad != event.nd_throw_rot_rad:
+                raise ValueError("event {}: nd_throw_rot_rad {} in {} != {} in {}".format(
+                    i_event, ev_e.nd_throw_rot_rad, electron_file, event.nd_throw_rot_rad, input_file))
+            # expected lepton: mu -> e for the swapped events, unchanged otherwise (lepton_swap_rootracker.py)
+            lep_pdg_mu = int(event.Genie_final_lep_pdg)
+            lep_pdg_e = int(ev_e.Genie_final_lep_pdg)
+            lep_pdg_exp = {13: 11, -13: -11}.get(lep_pdg_mu, lep_pdg_mu)
+            if lep_pdg_e != lep_pdg_exp:
+                print("WARNING: event {}: final-state lepton in {} is {}, expected {} (original {})".format(
+                    i_event, electron_file, lep_pdg_e, lep_pdg_exp, lep_pdg_mu))
+                n_ele_pdg_mismatch += 1
+            dep_e = fd_deps_from_event(ev_e, i_event)
+            if not len(dep_e):
+                print("WARNING: event {}: no deposits in {}: eventID missing from fd_deps_electron".format(
+                    i_event, electron_file))
+            fd_depos_electron_list.append(dep_e)
+            n_ele_written += 1
+            n_ele_swapped += int(abs(lep_pdg_mu) == 13)
+
         # Dump genie primaries
         primaries = np.empty(event.Genie_nParts, dtype=primaries_dtype)
         for i_prim, (pdg, p0, p1, p2, p3) in enumerate(
@@ -594,7 +682,12 @@ def dump(input_file, input_file_trim, output_file, param_reco_file=None, min_nEd
         np.concatenate(param_reco_list, axis=0) if param_reco_list else np.empty((0,)),
         np.concatenate(param_reco_part_list, axis=0) if param_reco_part_list else np.empty((0,)),
         np.concatenate(primaries_list, axis=0) if primaries_list else np.empty((0,)),
-        np.concatenate(lepton_list, axis=0) if lepton_list else np.empty((0,)))
+        np.concatenate(lepton_list, axis=0) if lepton_list else np.empty((0,)),
+        np.concatenate(fd_depos_electron_list, axis=0) if fd_depos_electron_list else np.empty((0,)))
+
+    if electron_file is not None:
+        print("fd_deps_electron: {} events written ({} swapped mu -> e, {} unchanged), {} with unexpected lepton pdg".format(
+            n_ele_written, n_ele_swapped, n_ele_written - n_ele_swapped, n_ele_pdg_mismatch))
 
 if __name__ == "__main__":
     fire.Fire(dump)
