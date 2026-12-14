@@ -15,12 +15,16 @@
 ################################################################################
 # Options
 
-GENIE_OUTPATH="/pnfs/dune/scratch/users/lorenzog/ndfd_pairs_test/FHC/genie"
-EDEP_OUTPATH="/pnfs/dune/scratch/users/lorenzog/ndfd_pairs_test/FHC/edep"
-CAF_OUTPATH="/pnfs/dune/scratch/users/lorenzog/ndfd_pairs_test/FHC/caf"
-NDFD_ROOT_OUTPUT="/pnfs/dune/scratch/users/lorenzog/ndfd_pairs_test/FHC/pair_root"
-PAIR_H5_OUTPUT="/pnfs/dune/scratch/users/lorenzog/ndfd_pairs_test/FHC/pair_allinfo_h5"
-LOG_OUTPUT="/pnfs/dune/scratch/users/lorenzog/ndfd_pairs_test/FHC/logs" # job stdout/stderr, FHC.<seed>.job.{out,err}
+# Output parent folder: all outputs go in subfolders of it, created by the job if missing (ifdh mkdir_p).
+# On the grid it comes from submit_stage1.sh (its default, or -o); this default is for runs without it.
+OUT_PARENT_FOLDER=${OUT_PARENT_FOLDER:-/pnfs/dune/scratch/users/lorenzog/ndfd_pairs_test/FHC}
+
+GENIE_OUTPATH="${OUT_PARENT_FOLDER}/genie"
+EDEP_OUTPATH="${OUT_PARENT_FOLDER}/edep"
+CAF_OUTPATH="${OUT_PARENT_FOLDER}/caf"
+NDFD_ROOT_OUTPUT="${OUT_PARENT_FOLDER}/pair_root"
+PAIR_H5_OUTPUT="${OUT_PARENT_FOLDER}/pair_allinfo_h5"
+LOG_OUTPUT="${OUT_PARENT_FOLDER}/logs" # job stdout/stderr, FHC.<seed>.job.{out,err}
 
 SAVE_GENIE=false
 SAVE_GTRAC=false # GENIE rootracker (edep-sim input), original and lepton-swapped
@@ -88,6 +92,7 @@ if [ "$INTERACTIVE" != true ] && [ "$SAVE_LOGS" = true ]; then
       setup ifdhc v2_6_6
     fi
     local tag=${HORN}.${RNDSEED:-unknown_seed_$$}
+    ifdh mkdir_p ${LOG_OUTPUT} >/dev/null 2>&1
     for s in out err; do
       if ifdh cp job.$s ${LOG_OUTPUT}/${tag}.job.$s >/dev/null 2>&1; then
         echo "log saved: ${LOG_OUTPUT}/${tag}.job.$s"
@@ -371,6 +376,12 @@ python ${UTILS_DIR}/count_events.py ${MODE}.${RNDSEED}.ghep.root input_file.gtra
        ${HORN}.${RNDSEED}.ndfd_preco_pairs.h5 || echo "WARNING: event count summary failed"
 
 echo "Copying files to dCache..."
+# ifdh cp does not create folders: make each output folder before its first copy (no-op if it exists)
+[ "$SAVE_GENIE" = true ] || [ "$SAVE_GTRAC" = true ] && ifdh mkdir_p ${GENIE_OUTPATH}
+[ "$SAVE_EDEP" = true ] || [ "$SAVE_EDEP_MAKECAF" = true ] && ifdh mkdir_p ${EDEP_OUTPATH}
+[ "$SAVE_CAF" = true ] && ifdh mkdir_p ${CAF_OUTPATH}
+[ "$SAVE_NDFD_ROOT" = true ] && ifdh mkdir_p ${NDFD_ROOT_OUTPUT}
+[ "$SAVE_PAIR_H5" = true ] && ifdh mkdir_p ${PAIR_H5_OUTPUT}
 if [ "$SAVE_GENIE" = true ]; then
   ifdh cp ${MODE}.${RNDSEED}.ghep.root ${GENIE_OUTPATH}/${HORN}.${RNDSEED}.ghep.root
 fi
