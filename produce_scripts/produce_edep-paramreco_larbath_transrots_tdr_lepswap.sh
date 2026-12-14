@@ -15,8 +15,9 @@
 ################################################################################
 # Options
 
-# Output parent folder: all outputs go in subfolders of it, created by the job if missing (ifdh mkdir_p).
-# On the grid it comes from submit_stage1.sh (its default, or -o); this default is for runs without it.
+# Output parent folder: all outputs go in subfolders of it, created by the job if missing (out_mkdir).
+# On the grid it comes from submit_stage1.sh (its default, or -o), at NERSC from submit_stage1_nersc.sh;
+# this default is for runs without them.
 OUT_PARENT_FOLDER=${OUT_PARENT_FOLDER:-/pnfs/dune/scratch/users/lorenzog/ndfd_pairs_test/FHC}
 
 GENIE_OUTPATH="${OUT_PARENT_FOLDER}/genie"
@@ -73,6 +74,16 @@ NPOT=$2 # 1e14 ~ 20-30 events
 
 ################################################################################
 
+# Create an output folder (and its parents; no-op if it exists): ifdh for dCache (/pnfs, Fermilab grid),
+# plain mkdir for a local file system (NERSC $SCRATCH: there ifdh mkdir_p works, but on an existing
+# folder it first fails, waits ~25 s and retries, filling the log with errors). ifdh cp copies to both.
+out_mkdir() {
+  case $1 in
+    /pnfs/*) ifdh mkdir_p "$1" ;;
+    *) mkdir -p "$1" ;;
+  esac
+}
+
 # Job logs: everything printed from here on also goes to job.out / job.err (jobsub still gets it too),
 # copied at exit, whatever the exit status, to LOG_OUTPUT/FHC.<seed>.job.{out,err}.
 # A job killed by the batch system (lifetime/memory exceeded) never reaches the exit trap: no logs then.
@@ -92,7 +103,7 @@ if [ "$INTERACTIVE" != true ] && [ "$SAVE_LOGS" = true ]; then
       setup ifdhc v2_6_6
     fi
     local tag=${HORN}.${RNDSEED:-unknown_seed_$$}
-    ifdh mkdir_p ${LOG_OUTPUT} >/dev/null 2>&1
+    out_mkdir ${LOG_OUTPUT} >/dev/null 2>&1
     for s in out err; do
       if ifdh cp job.$s ${LOG_OUTPUT}/${tag}.job.$s >/dev/null 2>&1; then
         echo "log saved: ${LOG_OUTPUT}/${tag}.job.$s"
@@ -150,7 +161,7 @@ OUTDIRS="${PAIR_H5_OUTPUT}"
 [ "$SAVE_CAF" = true ] && OUTDIRS+=" ${CAF_OUTPATH}"
 [ "$SAVE_NDFD_ROOT" = true ] && OUTDIRS+=" ${NDFD_ROOT_OUTPUT}"
 for d in $OUTDIRS; do
-  ifdh mkdir_p $d || { echo "ERROR: cannot create output folder $d"; exit 1; }
+  out_mkdir $d || { echo "ERROR: cannot create output folder $d"; exit 1; }
 done
 echo "Output folders ready: $OUTDIRS"
 
