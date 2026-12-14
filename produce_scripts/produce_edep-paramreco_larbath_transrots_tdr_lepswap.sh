@@ -140,6 +140,20 @@ declare -px > env.sh
 # Setting up for genie stuff
 source /cvmfs/dune.opensciencegrid.org/products/dune/setup_dune.sh
 setup ifdhc v2_6_6
+
+# Create the output folders now (ifdh cp does not, no-op if they exist): a bad path or missing
+# permission stops the job here, not after hours of simulation
+OUTDIRS="${PAIR_H5_OUTPUT}"
+[ "$SAVE_LOGS" = true ] && OUTDIRS+=" ${LOG_OUTPUT}"
+[ "$SAVE_GENIE" = true ] || [ "$SAVE_GTRAC" = true ] && OUTDIRS+=" ${GENIE_OUTPATH}"
+[ "$SAVE_EDEP" = true ] || [ "$SAVE_EDEP_MAKECAF" = true ] && OUTDIRS+=" ${EDEP_OUTPATH}"
+[ "$SAVE_CAF" = true ] && OUTDIRS+=" ${CAF_OUTPATH}"
+[ "$SAVE_NDFD_ROOT" = true ] && OUTDIRS+=" ${NDFD_ROOT_OUTPUT}"
+for d in $OUTDIRS; do
+  ifdh mkdir_p $d || { echo "ERROR: cannot create output folder $d"; exit 1; }
+done
+echo "Output folders ready: $OUTDIRS"
+
 setup dk2nugenie   v01_06_01f -q debug:e15
 setup genie_xsec   v2_12_10   -q DefaultPlusValenciaMEC
 setup genie_phyopt v2_12_10   -q dkcharmtau
@@ -376,12 +390,6 @@ python ${UTILS_DIR}/count_events.py ${MODE}.${RNDSEED}.ghep.root input_file.gtra
        ${HORN}.${RNDSEED}.ndfd_preco_pairs.h5 || echo "WARNING: event count summary failed"
 
 echo "Copying files to dCache..."
-# ifdh cp does not create folders: make each output folder before its first copy (no-op if it exists)
-[ "$SAVE_GENIE" = true ] || [ "$SAVE_GTRAC" = true ] && ifdh mkdir_p ${GENIE_OUTPATH}
-[ "$SAVE_EDEP" = true ] || [ "$SAVE_EDEP_MAKECAF" = true ] && ifdh mkdir_p ${EDEP_OUTPATH}
-[ "$SAVE_CAF" = true ] && ifdh mkdir_p ${CAF_OUTPATH}
-[ "$SAVE_NDFD_ROOT" = true ] && ifdh mkdir_p ${NDFD_ROOT_OUTPUT}
-[ "$SAVE_PAIR_H5" = true ] && ifdh mkdir_p ${PAIR_H5_OUTPUT}
 if [ "$SAVE_GENIE" = true ]; then
   ifdh cp ${MODE}.${RNDSEED}.ghep.root ${GENIE_OUTPATH}/${HORN}.${RNDSEED}.ghep.root
 fi
