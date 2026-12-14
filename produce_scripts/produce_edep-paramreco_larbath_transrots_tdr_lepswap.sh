@@ -20,6 +20,7 @@ EDEP_OUTPATH="/pnfs/dune/scratch/users/lorenzog/ndfd_pairs_test/FHC/edep"
 CAF_OUTPATH="/pnfs/dune/scratch/users/lorenzog/ndfd_pairs_test/FHC/caf"
 NDFD_ROOT_OUTPUT="/pnfs/dune/scratch/users/lorenzog/ndfd_pairs_test/FHC/pair_root"
 PAIR_H5_OUTPUT="/pnfs/dune/scratch/users/lorenzog/ndfd_pairs_test/FHC/pair_allinfo_h5"
+LOG_OUTPUT="/pnfs/dune/scratch/users/lorenzog/ndfd_pairs_test/FHC/logs" # job stdout/stderr, FHC.<seed>.job.{out,err}
 
 SAVE_GENIE=false
 SAVE_GTRAC=false # GENIE rootracker (edep-sim input), original and lepton-swapped
@@ -28,6 +29,7 @@ SAVE_EDEP_MAKECAF=false # summarised edep-sim for parameterised reco in mackeCAF
 SAVE_CAF=false # currently parameterised reco caf
 SAVE_NDFD_ROOT=false # nd and fd depo data after translation + rotation throws to select
 SAVE_PAIR_H5=true # nd-fd paired data file
+SAVE_LOGS=true # job stdout and stderr as text files in LOG_OUTPUT (also when the job fails)
 
 # These dirs need to be in the job tarball
 INPUTS_DIR="sim_inputs_larbath_selected_ndfd_pairs"
@@ -35,6 +37,7 @@ ND_CAFMAKER_DIR="ND_CAFMaker"
 TRANSROTS_DIR="DUNE_ND_GeoEff"
 VENV_DIR=".venv_3.9.2_ndfd_pairs"
 LEPTON_SWAP_DIR="lepton_swap" # ndfd_depos/lepton_swap, added to the code tarball by submit_stage1.sh
+UTILS_DIR="utils" # ndfd_depos/utils (count_events.py), added to the code tarball by submit_stage1.sh
 
 GEOMETRY_LARBATH="LArBath_ndtopvol.gdml"
 GEOMETRY_ND="MPD_SPY_LAr.gdml"
@@ -66,6 +69,38 @@ NPOT=$2 # 1e14 ~ 20-30 events
 
 ################################################################################
 
+# Job logs: everything printed from here on also goes to job.out / job.err (jobsub still gets it too),
+# copied at exit, whatever the exit status, to LOG_OUTPUT/FHC.<seed>.job.{out,err}.
+# A job killed by the batch system (lifetime/memory exceeded) never reaches the exit trap: no logs then.
+if [ "$INTERACTIVE" != true ] && [ "$SAVE_LOGS" = true ]; then
+  JOB_DIR=$PWD
+  exec 3>&1 4>&2
+  exec > >(tee -a "$JOB_DIR/job.out") 2> >(tee -a "$JOB_DIR/job.err" >&2)
+  save_logs() {
+    local rc=$?
+    echo "Exit status: $rc"
+    exec 1>&3 2>&4  # close the pipes to tee, so the files are complete
+    sleep 2
+    cd "$JOB_DIR"
+    # ifdh may not be set up yet (early failure) or lost after an environment reset
+    if ! command -v ifdh >/dev/null; then
+      source /cvmfs/dune.opensciencegrid.org/products/dune/setup_dune.sh >/dev/null 2>&1
+      setup ifdhc v2_6_6
+    fi
+    local tag=${HORN}.${RNDSEED:-unknown_seed_$$}
+    for s in out err; do
+      if ifdh cp job.$s ${LOG_OUTPUT}/${tag}.job.$s >/dev/null 2>&1; then
+        echo "log saved: ${LOG_OUTPUT}/${tag}.job.$s"
+      else
+        echo "WARNING: copy of job.$s to ${LOG_OUTPUT} failed"
+      fi
+    done
+    exit $rc
+  }
+  trap save_logs EXIT
+fi
+
+# tarball files and folders
 if [ "$INTERACTIVE" = true ]; then
   PROCESS=0 # or 1?
 else
@@ -74,6 +109,7 @@ else
   cp -r ${INPUT_TAR_DIR_LOCAL}/${ND_CAFMAKER_DIR} .
   cp -r ${INPUT_TAR_DIR_LOCAL}/${TRANSROTS_DIR} .
   cp -r ${INPUT_TAR_DIR_LOCAL}/${LEPTON_SWAP_DIR} .
+  cp -r ${INPUT_TAR_DIR_LOCAL}/${UTILS_DIR} .
   # the venv may come in a second tarball (submit_stage1.sh), unpacked in INPUT_TAR_DIR_LOCAL_1
   cp -r ${INPUT_TAR_DIR_LOCAL_1:-$INPUT_TAR_DIR_LOCAL}/${VENV_DIR} .
 fi
@@ -328,49 +364,11 @@ python dumpTree_larndsimv0_3_4_transrots-paramreco.py --param_reco_file ${HORN}.
 
 # Event counts through the chain, for the job log (read only: a failure here only prints a warning)
 echo "Event count summary"
-python - ${MODE}.${RNDSEED}.ghep.root input_file.gtrac.root input_file_swap.gtrac.root \
-         edep_larbath.${RNDSEED}.root edep_ND.${RNDSEED}.root edep_larbath_swap.${RNDSEED}.root \
-         ${HORN}.${RNDSEED}.nd.CAF.root n2fd_outputs/root_out/n2fd_paired_out.root \
-         n2fd_outputs_trim/root_out/n2fd_paired_out.root n2fd_outputs_electron/root_out/n2fd_paired_out.root \
-         ${HORN}.${RNDSEED}.ndfd_preco_pairs.h5 <<'EOF' || echo "WARNING: event count summary failed"
-import sys
-import ROOT
-import numpy as np
-import h5py
-(ghep, gtrac, gtrac_swap, edep_lb, edep_nd, edep_lb_swap, caf,
- n2fd, n2fd_trim, n2fd_ele, h5) = sys.argv[1:]
-
-def entries(path, tree, passed=False):
-    f = ROOT.TFile.Open(path)
-    if not f or f.IsZombie():
-        return "missing"
-    t = f.Get(tree)
-    if not t:
-        return "no {} tree".format(tree)
-    n = t.GetEntries()
-    if passed:
-        n = "{} ({} passed throws)".format(n, t.GetEntries("nd_fd_throws_passed"))
-    f.Close()
-    return n
-
-rows = [("1A GENIE (ghep)", ghep, "gtree", False),
-        ("1A GENIE rootracker", gtrac, "gRooTracker", False),
-        ("1B lepton-swapped rootracker", gtrac_swap, "gRooTracker", False),
-        ("1B edep-sim LAr bath", edep_lb, "EDepSimEvents", False),
-        ("1B edep-sim ND", edep_nd, "EDepSimEvents", False),
-        ("1B edep-sim LAr bath, swapped", edep_lb_swap, "EDepSimEvents", False),
-        ("1C CAF", caf, "caf", False),
-        ("1D throws, untrimmed", n2fd, "myEvents", True),
-        ("1D throws, trim", n2fd_trim, "myEvents", True),
-        ("1D throws, swapped (electron)", n2fd_ele, "myEvents", True)]
-for label, path, tree, passed in rows:
-    print("  {:32s} {}".format(label, entries(path, tree, passed)))
-with h5py.File(h5, "r") as f:
-    for k in f:
-        d = f[k]
-        ev = len(np.unique(d["eventID"])) if d.dtype.names and "eventID" in d.dtype.names else "-"
-        print("  {:32s} {} rows, {} events".format("1E h5 " + k, d.shape[0], ev))
-EOF
+python ${UTILS_DIR}/count_events.py ${MODE}.${RNDSEED}.ghep.root input_file.gtrac.root input_file_swap.gtrac.root \
+       edep_larbath.${RNDSEED}.root edep_ND.${RNDSEED}.root edep_larbath_swap.${RNDSEED}.root \
+       ${HORN}.${RNDSEED}.nd.CAF.root n2fd_outputs/root_out/n2fd_paired_out.root \
+       n2fd_outputs_trim/root_out/n2fd_paired_out.root n2fd_outputs_electron/root_out/n2fd_paired_out.root \
+       ${HORN}.${RNDSEED}.ndfd_preco_pairs.h5 || echo "WARNING: event count summary failed"
 
 echo "Copying files to dCache..."
 if [ "$SAVE_GENIE" = true ]; then

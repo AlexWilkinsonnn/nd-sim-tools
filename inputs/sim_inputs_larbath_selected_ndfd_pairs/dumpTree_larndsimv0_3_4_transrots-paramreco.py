@@ -128,6 +128,45 @@ def fd_deps_from_event(ev, i_event):
     dep["outsideNDLAr"] = -1
     return dep
 
+def primaries_from_event(ev, i_event):
+    """GENIE primaries of one myEvents entry, in primaries_dtype (same columns as in dump())."""
+    n = int(ev.Genie_nParts)
+    prim = np.empty(n, dtype=primaries_dtype)
+    prim["eventID"] = i_event
+    prim["pdg"] = [ev.GenieParts_pdg[i] for i in range(n)]
+    for k in range(4):
+        prim["p{}_MeV".format(k)] = [getattr(ev, "GenieParts_p{}_MeV".format(k))[i] for i in range(n)]
+    return prim
+
+def lepton_fd_from_event(ev, i_event):
+    """Final-state lepton of one myEvents entry, in lepton_dtype: GENIE pdg and 4-momentum only.
+    The ND columns (NN probabilities, kinetic energy outside ND-LAr) are NaN: no ND counterpart."""
+    lep = np.empty(1, dtype=lepton_dtype)
+    lep["eventID"] = i_event
+    lep["pdg"] = ev.Genie_final_lep_pdg
+    for k in range(4):
+        lep["p{}_MeV".format(k)] = getattr(ev, "Genie_final_lep_p{}_MeV".format(k))
+    lep["nn_lep_contained_prob"] = np.nan
+    lep["nn_lep_tracker_prob"] = np.nan
+    lep["lep_ke_outside_ndlar_MeV"] = np.nan
+    return lep
+
+def fd_ehad_from_event(ev, i_event, had_true):
+    """FD hadronic deposited energies [GeV] of one myEvents entry, in fd_ehad_dtype (as in dump())."""
+    eh = np.empty(1, dtype=fd_ehad_dtype)
+    eh["eventID"] = i_event
+    eh["fd_true_had_edep"] = ev.FD_TrueHadEdep * 0.001
+    eh["fd_true_had_out_edep"] = ev.FD_TrueHadOutEdep * 0.001
+    eh["fd_true_had_cont_edep"] = ev.FD_TrueHadContEdep * 0.001
+    eh["fd_true_had_act_edep"] = ev.FD_TrueHadActEdep * 0.001
+    eh["fd_true_had_edep_collar"] = ev.FD_TrueHadEdepCollar * 0.001
+    eh["hadTrue"] = had_true
+    return eh
+
+# Lepton-swapped (electron) datasets: name -> dtype. Same eventIDs as their muon counterparts.
+ELECTRON_DATASETS = {"fd_deps_electron": depos_dtype, "primaries_electron": primaries_dtype,
+                     "lepton_electron": lepton_dtype, "fd_ehad_electron": fd_ehad_dtype}
+
 # Prep HDF5 file for writing
 def initHDF5File(output_file, paramreco, lepton_swap=False):
     with h5py.File(output_file, 'w') as f:
@@ -139,7 +178,8 @@ def initHDF5File(output_file, paramreco, lepton_swap=False):
         f.create_dataset('fd_deps_trim', (0,), dtype=depos_dtype, maxshape=(None,))
         f.create_dataset('fd_vertices', (0,), dtype=vertices_dtype, maxshape=(None,))
         if lepton_swap:
-            f.create_dataset('fd_deps_electron', (0,), dtype=depos_dtype, maxshape=(None,))
+            for name, dt in ELECTRON_DATASETS.items():
+                f.create_dataset(name, (0,), dtype=dt, maxshape=(None,))
         if paramreco:
             f.create_dataset("nd_ehad", (0,), dtype=nd_ehad_dtype, maxshape=(None,))
             f.create_dataset('nd_paramreco', (0,), dtype=paramreco_dtype, maxshape=(None,))
@@ -150,18 +190,20 @@ def initHDF5File(output_file, paramreco, lepton_swap=False):
 # Resize HDF5 file and save output arrays
 def updateHDF5File(
     output_file, segments, vertices, fd_deps, fd_deps_trim, fd_vertices, fd_ehad, fd_ehad_trim, nd_ehad, nd_paramreco, nd_paramreco_part, primaries, lepton,
-    fd_deps_electron=()
+    electron=None
 ):
+    electron = electron or {}
     if any([
         len(segments), len(vertices), len(fd_deps), len(fd_deps_trim), len(fd_vertices),
         len(fd_ehad), len(fd_ehad_trim), len(nd_ehad), len(nd_paramreco), len(nd_paramreco_part), len(primaries), len(lepton),
-        len(fd_deps_electron)
+        any(len(v) for v in electron.values())
     ]):
         with h5py.File(output_file, 'a') as f:
-            if len(fd_deps_electron):
-                ndeps_e = len(f['fd_deps_electron'])
-                f['fd_deps_electron'].resize((ndeps_e+len(fd_deps_electron),))
-                f['fd_deps_electron'][ndeps_e:] = fd_deps_electron
+            for name, arr in electron.items():
+                if len(arr):
+                    n_e = len(f[name])
+                    f[name].resize((n_e+len(arr),))
+                    f[name][n_e:] = arr
 
             if len(segments):
                 nseg = len(f['segments'])
@@ -273,7 +315,7 @@ def dump(input_file, input_file_trim, output_file, param_reco_file=None, min_nEd
     param_reco_part_list = list()
     primaries_list = list()
     lepton_list = list()
-    fd_depos_electron_list = list()
+    electron_lists = {name: list() for name in ELECTRON_DATASETS}
 
     for i_event, (event, event_trim) in enumerate(zip(inputTree, inputTreeTrim)):
         if ((i_event) % 50 == 0):
@@ -523,7 +565,13 @@ def dump(input_file, input_file_trim, output_file, param_reco_file=None, min_nEd
             if not len(dep_e):
                 print("WARNING: event {}: no deposits in {}: eventID missing from fd_deps_electron".format(
                     i_event, electron_file))
-            fd_depos_electron_list.append(dep_e)
+            electron_lists["fd_deps_electron"].append(dep_e)
+            # GENIE primaries and final-state lepton of the swapped event (from the GENIE copy in the
+            # swapped edep-sim file), and its FD hadronic deposited energy (deposits not from the
+            # primary lepton and its descendants). hadTrue from the CAF of the original event: same hadrons.
+            electron_lists["primaries_electron"].append(primaries_from_event(ev_e, i_event))
+            electron_lists["lepton_electron"].append(lepton_fd_from_event(ev_e, i_event))
+            electron_lists["fd_ehad_electron"].append(fd_ehad_from_event(ev_e, i_event, caf_had_true))
             n_ele_written += 1
             n_ele_swapped += int(abs(lep_pdg_mu) == 13)
 
@@ -683,7 +731,7 @@ def dump(input_file, input_file_trim, output_file, param_reco_file=None, min_nEd
         np.concatenate(param_reco_part_list, axis=0) if param_reco_part_list else np.empty((0,)),
         np.concatenate(primaries_list, axis=0) if primaries_list else np.empty((0,)),
         np.concatenate(lepton_list, axis=0) if lepton_list else np.empty((0,)),
-        np.concatenate(fd_depos_electron_list, axis=0) if fd_depos_electron_list else np.empty((0,)))
+        {name: np.concatenate(l, axis=0) for name, l in electron_lists.items() if l})
 
     if electron_file is not None:
         print("fd_deps_electron: {} events written ({} swapped mu -> e, {} unchanged), {} with unexpected lepton pdg".format(
